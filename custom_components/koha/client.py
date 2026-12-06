@@ -4,9 +4,13 @@ import re
 from datetime import datetime, date
 from html.parser import HTMLParser
 from typing import Any
-from urllib.parse import parse_qs, urlparse
 
 from aiohttp import ClientSession
+
+# Koha 25.11 serves a signed CSRF token in a meta tag on every OPAC page.
+# Form posts (login, renew) are rejected with HTTP 403 without it.
+_CSRF_META_RE = re.compile(r'<meta name="csrf-token" content="([^"]+)"')
+_BORROWERNUMBER_RE = re.compile(r'name="borrowernumber" value="(\d+)"')
 
 
 class KohaAuthError(Exception):
@@ -82,15 +86,24 @@ class CheckoutTableParser(HTMLParser):
             self._td_class = a.get("class", "")
             self._td_data_order = a.get("data-order", "")
             self._td_text = ""
-        if tag == "span" and self._in_td and "biblio-title" in self._td_class:
-            self._title_span = True
-        if tag == "span" and self._in_td and a.get("class") == "tdlabel":
-            self._in_label = True
+        if tag == "span" and self._in_td:
+            span_class = a.get("class", "")
+            if "biblio-title" in span_class:
+                self._title_span = True
+            elif span_class == "tdlabel":
+                self._in_label = True
         if tag == "a" and self._in_td and "renew" in self._td_class:
             href = a.get("href", "")
             m = re.search(r'[?&]item=(\d+)', href)
             if m:
                 self._current["item_id"] = int(m.group(1))
+            issue = a.get("data-issue")
+            if issue and issue.isdigit():
+                self._current["item_id"] = int(issue)
+        if tag == "input" and self._in_td and "renew" in self._td_class:
+            issue = a.get("value")
+            if a.get("name") == "issue" and issue and issue.isdigit():
+                self._current["item_id"] = int(issue)
 
     def handle_endtag(self, tag):
         if not self._in_table:
@@ -142,7 +155,7 @@ class CheckoutTableParser(HTMLParser):
     def handle_data(self, data):
         if self._title_span:
             self._td_text += data
-        elif self._in_td and not self._title_span and not self._in_label:
+        elif self._in_td and "title" not in self._td_class and not self._in_label:
             self._td_text += data
 
 
@@ -154,25 +167,44 @@ class KohaClient:
         self._password = password
 
     async def login(self) -> None:
-        resp = await self._session.post(
-            f"{self._url}/cgi-bin/koha/opac-user.pl",
-            data={"userid": self._userid, "password": self._password},
-            allow_redirects=True,
-        )
+        login_url = f"{self._url}/cgi-bin/koha/opac-user.pl"
+        resp = await self._session.get(login_url, allow_redirects=True)
+        if resp.status != 200:
+            raise KohaAuthError(f"Login page returned HTTP {resp.status}")
+        html = await resp.text()
+
+        data = {"koha_login_context": "opac"}
+        if 'name="login_op"' in html:
+            data["login_op"] = "cud-login"
+        if 'name="login_userid"' in html:
+            # Koha >= 25.11 renamed the login form fields
+            data["login_userid"] = self._userid
+            data["login_password"] = self._password
+        else:
+            data["userid"] = self._userid
+            data["password"] = self._password
+        token = _CSRF_META_RE.search(html)
+        if token:
+            data["csrf_token"] = token.group(1)
+
+        resp = await self._session.post(login_url, data=data, allow_redirects=True)
         if resp.status != 200:
             raise KohaAuthError(f"Login returned HTTP {resp.status}")
-        cgisessid = resp.cookies.get("CGISESSID")
-        if not cgisessid:
-            raise KohaAuthError("No CGISESSID cookie received — login failed")
+        html = await resp.text()
+        if 'id="userdetails"' not in html:
+            raise KohaAuthError("Login did not reach the OPAC account page")
 
-    async def get_checkouts(self) -> list[Checkout]:
+    async def _fetch_account_page(self) -> str:
         resp = await self._session.get(
             f"{self._url}/cgi-bin/koha/opac-user.pl",
             allow_redirects=True,
         )
         if resp.status != 200:
             raise KohaParseError(f"OPAC page returned HTTP {resp.status}")
-        html = await resp.text()
+        return await resp.text()
+
+    async def get_checkouts(self) -> list[Checkout]:
+        html = await self._fetch_account_page()
         parser = CheckoutTableParser()
         parser.feed(html)
         return [Checkout(**c) for c in parser.checkouts]
@@ -182,14 +214,32 @@ class KohaClient:
         if item_id is None:
             raise KohaRenewError("Checkout has no item id")
         await self.login()
-        resp = await self._session.get(
+        html = await self._fetch_account_page()
+
+        token = _CSRF_META_RE.search(html)
+        if not token:
+            raise KohaRenewError("No CSRF token found on OPAC account page")
+        data = {
+            "csrf_token": token.group(1),
+            "op": "cud-renew",
+            "from": "opac_user",
+            "issue": str(item_id),
+        }
+        borrowernumber = _BORROWERNUMBER_RE.search(html)
+        if borrowernumber:
+            data["borrowernumber"] = borrowernumber.group(1)
+
+        resp = await self._session.post(
             f"{self._url}/cgi-bin/koha/opac-renew.pl",
-            params={"from": "opac_user", "item": str(item_id)},
+            data=data,
             allow_redirects=True,
         )
         if resp.status != 200:
             raise KohaRenewError(f"opac-renew.pl returned HTTP {resp.status}")
-        for checkout in await self.get_checkouts():
+
+        parser = CheckoutTableParser()
+        parser.feed(await resp.text())
+        for checkout in (Checkout(**c) for c in parser.checkouts):
             if checkout.item_id == item_id:
                 return checkout
         raise KohaRenewError(

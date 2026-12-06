@@ -27,7 +27,11 @@ The component is bundled — no pip installs needed. `KohaClient` uses stdlib `h
 
 ## Deploy
 
-Copy the `custom_components/koha/` directory into your HA `config/custom_components/`, restart HA, then add via **Settings → Devices & Services → Add Integration** → search "Koha".
+Deployment happens **only via GitHub → HACS**. Do not copy or rsync files to the HA host; the live installation must match the published HACS release.
+
+Workflow: commit and push to `master`, publish/tag a release if needed, then update the integration in HACS and restart HA.
+
+After installing, add via **Settings → Devices & Services → Add Integration** → search "Koha".
 
 HA prefixes entity IDs with the config entry title (e.g. config title "Bücherei" → `sensor.bucherei_library_loans`).
 
@@ -69,9 +73,11 @@ Cookie auth is universally available — it uses the standard Koha OPAC session 
 
 ### Cookie auth flow
 
-1. `POST /cgi-bin/koha/opac-user.pl` with `userid` + `password` (standard HTML form)
-2. Extract `CGISESSID` cookie from response
-3. Send it with every REST API call (`Cookie: CGISESSID=<value>`)
+1. `GET /cgi-bin/koha/opac-user.pl` — read the signed `csrf-token` from `<meta name="csrf-token">`
+2. `POST /cgi-bin/koha/opac-user.pl` with the login form fields (see below) + `csrf_token`
+3. Session cookie `CGISESSID` is stored in the aiohttp cookie jar and sent with every subsequent request
+
+Koha 25.11 renamed the OPAC login fields: use `login_userid` + `login_password` (older versions used `userid` + `password`) and include `login_op=cud-login` + `koha_login_context=opac`. Posts without a valid `csrf_token` are rejected with HTTP 403. A successful login is detected by the presence of `id="userdetails"` on the returned page (the login modal is also present on the account page, so checking for the form is not reliable).
 
 ## Important: no public REST endpoint for patron's own checkouts
 
@@ -81,7 +87,11 @@ Cookie auth is universally available — it uses the standard Koha OPAC session 
 
 The OPAC account page (`/cgi-bin/koha/opac-user.pl` after login) renders all checkout data server-side in an HTML `<table id="checkoutst">`. Parse it to extract titles, due dates, renewal info, and barcodes.
 
-A working stdlib-only test script is at `test_auth.py`.
+### Renewal (Koha 25.11)
+
+The renew link is no longer `GET /cgi-bin/koha/opac-renew.pl?item=<id>`. Each `td.renew` contains an `<a data-issue="<id>" data-action="/cgi-bin/koha/opac-renew.pl" data-op="cud-renew">` and a hidden `<input name="issue" value="<id>">`. Renew with:
+
+`POST /cgi-bin/koha/opac-renew.pl` and form data `csrf_token`, `issue=<id>`, `op=cud-renew`, `from=opac_user` (plus optional `borrowernumber`). A missing/invalid CSRF token returns HTTP 403.
 
 ## Research log (historical)
 
